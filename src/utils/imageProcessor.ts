@@ -1,26 +1,116 @@
 /**
  * Client-side image processing utilities:
- *  - decoding (createImageBitmap → <img> fallback)
- *  - high-quality resizing + WebP encoding (OffscreenCanvas → <canvas> fallback)
+ *  - decoding (createImageBitmap → <img> fallback, including SVG)
+ *  - high-quality resizing (multi-step halving via OffscreenCanvas → <canvas>)
+ *  - multi-format encoding (WebP, JPEG, PNG, AVIF via @jsquash/avif, pure-JS BMP & ICO)
  *  - byte formatting / naming helpers
  *  - a small promise concurrency limiter
  *  - ZIP packaging + download helpers
  */
-import type { EncodeSettings } from '../types/image';
+import type { EncodeSettings, IcoSizeOption, OutputFormat } from '../types/image';
 
 /* -------------------------------------------------------------------------- */
 /*                               Format support                               */
 /* -------------------------------------------------------------------------- */
 
-export const ACCEPTED_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/avif'] as const;
-export const ACCEPT_ATTRIBUTE = ACCEPTED_MIME_TYPES.join(',');
+export const OUTPUT_FORMATS: readonly OutputFormat[] = ['webp', 'jpeg', 'png', 'avif', 'bmp', 'ico'];
+export const ICO_SIZE_OPTIONS: readonly IcoSizeOption[] = ['auto', 16, 32, 48, 64, 128, 256];
+export const ICO_MAX_DIMENSION = 256;
 
-const ACCEPTED_EXTENSION_RE = /\.(png|jpe?g|webp|avif)$/i;
+export interface FormatMetadata {
+  label: string;
+  shortLabel: string;
+  extension: string;
+  mime: string;
+  lossy: boolean;
+  supportsAlpha: boolean;
+}
 
-/** True if the file looks like a supported input (by MIME type, or by extension when MIME is missing). */
+export const FORMAT_META: Record<OutputFormat, FormatMetadata> = {
+  webp: { label: 'WebP', shortLabel: 'WEBP', extension: 'webp', mime: 'image/webp', lossy: true, supportsAlpha: true },
+  jpeg: { label: 'JPEG', shortLabel: 'JPG', extension: 'jpg', mime: 'image/jpeg', lossy: true, supportsAlpha: false },
+  png: { label: 'PNG', shortLabel: 'PNG', extension: 'png', mime: 'image/png', lossy: false, supportsAlpha: true },
+  avif: { label: 'AVIF', shortLabel: 'AVIF', extension: 'avif', mime: 'image/avif', lossy: true, supportsAlpha: true },
+  bmp: { label: 'BMP', shortLabel: 'BMP', extension: 'bmp', mime: 'image/bmp', lossy: false, supportsAlpha: false },
+  ico: { label: 'ICO', shortLabel: 'ICO', extension: 'ico', mime: 'image/x-icon', lossy: false, supportsAlpha: true },
+};
+
+export const ACCEPTED_MIME_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/pjpeg',
+  'image/webp',
+  'image/avif',
+  'image/gif',
+  'image/bmp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+  'image/svg+xml',
+] as const;
+
+const ACCEPTED_EXTENSIONS = [
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.jfif',
+  '.pjpeg',
+  '.pjp',
+  '.webp',
+  '.avif',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.svg',
+] as const;
+
+export const ACCEPT_ATTRIBUTE = [...ACCEPTED_MIME_TYPES, ...ACCEPTED_EXTENSIONS].join(',');
+
+const ACCEPTED_EXTENSION_RE = /\.(png|jpe?g|jfif|pjpeg|pjp|webp|avif|gif|bmp|ico|svg)$/i;
+
+/** True if the file looks like a supported input (by MIME type or file extension). */
 export function isSupportedImage(file: File): boolean {
   if ((ACCEPTED_MIME_TYPES as readonly string[]).includes(file.type)) return true;
-  return file.type === '' && ACCEPTED_EXTENSION_RE.test(file.name);
+  return ACCEPTED_EXTENSION_RE.test(file.name);
+}
+
+const EXT_FORMAT_LABEL_MAP: Record<string, string> = {
+  png: 'PNG',
+  jpg: 'JPG',
+  jpeg: 'JPG',
+  jfif: 'JFIF',
+  pjpeg: 'JFIF',
+  pjp: 'JFIF',
+  webp: 'WEBP',
+  avif: 'AVIF',
+  gif: 'GIF',
+  bmp: 'BMP',
+  ico: 'ICO',
+  svg: 'SVG',
+};
+
+const MIME_FORMAT_LABEL_MAP: Record<string, string> = {
+  'image/png': 'PNG',
+  'image/jpeg': 'JPG',
+  'image/pjpeg': 'JFIF',
+  'image/webp': 'WEBP',
+  'image/avif': 'AVIF',
+  'image/gif': 'GIF',
+  'image/bmp': 'BMP',
+  'image/x-icon': 'ICO',
+  'image/vnd.microsoft.icon': 'ICO',
+  'image/svg+xml': 'SVG',
+};
+
+/** Returns a short uppercase format badge label (e.g. `JFIF`, `PNG`, `SVG`) for a source file. */
+export function detectSourceFormatLabel(file: File): string {
+  const match = /\.([^./\\]+)$/.exec(file.name.trim());
+  if (match) {
+    const mapped = EXT_FORMAT_LABEL_MAP[match[1].toLowerCase()];
+    if (mapped) return mapped;
+  }
+  const byMime = MIME_FORMAT_LABEL_MAP[file.type.toLowerCase()];
+  if (byMime) return byMime;
+  return 'IMG';
 }
 
 /* -------------------------------------------------------------------------- */
@@ -95,18 +185,49 @@ export function computeTargetDimensionsByMaxWidth(
   };
 }
 
-/** Resolves output dimensions for either `%` scale mode or `PX` max-width mode. */
+function fitDimensionsWithin(
+  width: number,
+  height: number,
+  maxSide: number,
+): { width: number; height: number } {
+  const longest = Math.max(width, height);
+  if (longest <= maxSide) return { width, height };
+  const ratio = maxSide / longest;
+  return {
+    width: Math.max(1, Math.round(width * ratio)),
+    height: Math.max(1, Math.round(height * ratio)),
+  };
+}
+
+/** Resolves output dimensions for the active tab, resize mode, and ICO size constraints. */
 export function resolveTargetDimensions(
   originalWidth: number,
   originalHeight: number,
-  settings: Pick<EncodeSettings, 'mode' | 'scale' | 'maxWidth'>,
+  settings: Pick<EncodeSettings, 'tab' | 'format' | 'mode' | 'scale' | 'maxWidth' | 'icoSize'>,
 ): { width: number; height: number } {
-  if (settings.mode === 'px') {
+  let base: { width: number; height: number };
+
+  if (settings.tab === 'convert') {
+    base = {
+      width: Math.max(1, Math.round(originalWidth)),
+      height: Math.max(1, Math.round(originalHeight)),
+    };
+  } else if (settings.mode === 'px') {
     const maxWidth = clamp(settings.maxWidth, MIN_MAX_WIDTH, MAX_MAX_WIDTH);
-    return computeTargetDimensionsByMaxWidth(originalWidth, originalHeight, maxWidth);
+    base = computeTargetDimensionsByMaxWidth(originalWidth, originalHeight, maxWidth);
+  } else {
+    const scale = clamp(settings.scale, MIN_SCALE, MAX_SCALE);
+    base = computeTargetDimensions(originalWidth, originalHeight, scale);
   }
-  const scale = clamp(settings.scale, MIN_SCALE, MAX_SCALE);
-  return computeTargetDimensions(originalWidth, originalHeight, scale);
+
+  if (settings.format === 'ico') {
+    if (settings.icoSize === 'auto') {
+      return fitDimensionsWithin(base.width, base.height, ICO_MAX_DIMENSION);
+    }
+    return { width: settings.icoSize, height: settings.icoSize };
+  }
+
+  return base;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -162,7 +283,8 @@ function decodeWithImageElement(file: Blob): Promise<DecodedImage> {
 }
 
 async function decodeImage(file: Blob): Promise<DecodedImage> {
-  if (typeof createImageBitmap === 'function') {
+  const isSvg = file.type === 'image/svg+xml' || (file instanceof File && /\.svg$/i.test(file.name));
+  if (!isSvg && typeof createImageBitmap === 'function') {
     try {
       const bitmap = await createImageBitmap(file);
       return {
@@ -172,7 +294,7 @@ async function decodeImage(file: Blob): Promise<DecodedImage> {
         release: () => bitmap.close(),
       };
     } catch {
-      // Some browsers can't decode certain formats (e.g. AVIF) via createImageBitmap
+      // Some browsers can't decode certain formats (e.g. AVIF or ICO) via createImageBitmap
       // but can through <img>. Fall through to the element-based decoder.
     }
   }
@@ -180,7 +302,7 @@ async function decodeImage(file: Blob): Promise<DecodedImage> {
 }
 
 /* -------------------------------------------------------------------------- */
-/*                             Resize + WebP encode                           */
+/*                             Resize + Multi-format                          */
 /* -------------------------------------------------------------------------- */
 
 type AnyCanvas = OffscreenCanvas | HTMLCanvasElement;
@@ -206,10 +328,12 @@ function drawHighQuality(
   srcHeight: number,
   dstWidth: number,
   dstHeight: number,
+  dx = 0,
+  dy = 0,
 ): void {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(source, 0, 0, srcWidth, srcHeight, 0, 0, dstWidth, dstHeight);
+  ctx.drawImage(source, 0, 0, srcWidth, srcHeight, dx, dy, dstWidth, dstHeight);
 }
 
 /**
@@ -302,13 +426,223 @@ function createHtmlSurface(width: number, height: number): CanvasSurface | null 
   return { canvas, ctx };
 }
 
+function renderToSurface(
+  source: CanvasImageSource,
+  originalWidth: number,
+  originalHeight: number,
+  targetWidth: number,
+  targetHeight: number,
+  targetCtx: Context2D,
+  createSurface: SurfaceFactory,
+  settings: EncodeSettings,
+): void {
+  const meta = FORMAT_META[settings.format];
+
+  // Fill background matte before drawing for formats without alpha (JPEG, BMP).
+  if (!meta.supportsAlpha) {
+    targetCtx.fillStyle = settings.matteColor || '#ffffff';
+    targetCtx.fillRect(0, 0, targetWidth, targetHeight);
+  }
+
+  // For fixed-size square ICO presets, center-contain aspect ratio cleanly on the square canvas.
+  if (settings.format === 'ico' && settings.icoSize !== 'auto') {
+    const fitted = fitDimensionsWithin(originalWidth, originalHeight, settings.icoSize);
+    if (fitted.width === targetWidth && fitted.height === targetHeight) {
+      renderWithStepDown(
+        source,
+        originalWidth,
+        originalHeight,
+        targetWidth,
+        targetHeight,
+        targetCtx,
+        createSurface,
+      );
+      return;
+    }
+
+    const inner = createSurface(fitted.width, fitted.height);
+    if (!inner) {
+      throw new ImageProcessingError('Could not allocate intermediate canvas for ICO sizing.');
+    }
+    try {
+      renderWithStepDown(
+        source,
+        originalWidth,
+        originalHeight,
+        fitted.width,
+        fitted.height,
+        inner.ctx,
+        createSurface,
+      );
+      const dx = Math.floor((targetWidth - fitted.width) / 2);
+      const dy = Math.floor((targetHeight - fitted.height) / 2);
+      drawHighQuality(targetCtx, inner.canvas, fitted.width, fitted.height, fitted.width, fitted.height, dx, dy);
+    } finally {
+      releaseCanvas(inner.canvas);
+    }
+    return;
+  }
+
+  renderWithStepDown(
+    source,
+    originalWidth,
+    originalHeight,
+    targetWidth,
+    targetHeight,
+    targetCtx,
+    createSurface,
+  );
+}
+
+/** Encodes RGBA `ImageData` into an uncompressed 24-bit BGR BMP Blob. */
+export function encodeRgbaToBmpBlob(imageData: ImageData): Blob {
+  const { width, height, data } = imageData;
+  const rowStride = Math.ceil((width * 3) / 4) * 4;
+  const pixelArraySize = rowStride * height;
+  const fileSize = 54 + pixelArraySize;
+  const buffer = new ArrayBuffer(fileSize);
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+
+  // BITMAPFILEHEADER (14 bytes)
+  view.setUint8(0, 0x42); // 'B'
+  view.setUint8(1, 0x4d); // 'M'
+  view.setUint32(2, fileSize, true);
+  view.setUint32(6, 0, true); // reserved
+  view.setUint32(10, 54, true); // pixel data offset
+
+  // BITMAPINFOHEADER (40 bytes)
+  view.setUint32(14, 40, true);
+  view.setInt32(18, width, true);
+  view.setInt32(22, height, true); // positive = bottom-up scanlines
+  view.setUint16(26, 1, true); // color planes
+  view.setUint16(28, 24, true); // 24-bit BGR
+  view.setUint32(30, 0, true); // BI_RGB (no compression)
+  view.setUint32(34, pixelArraySize, true);
+  view.setInt32(38, 2835, true); // 72 DPI
+  view.setInt32(42, 2835, true);
+  view.setUint32(46, 0, true);
+  view.setUint32(50, 0, true);
+
+  // Pixel data (bottom-up rows, BGR byte order)
+  for (let y = 0; y < height; y++) {
+    const srcRow = (height - 1 - y) * width * 4;
+    const dstRow = 54 + y * rowStride;
+    for (let x = 0; x < width; x++) {
+      const s = srcRow + x * 4;
+      const d = dstRow + x * 3;
+      bytes[d] = data[s + 2];     // B
+      bytes[d + 1] = data[s + 1]; // G
+      bytes[d + 2] = data[s];     // R
+    }
+  }
+
+  return new Blob([buffer], { type: 'image/bmp' });
+}
+
+/** Wraps a PNG payload into a single-entry Windows `.ico` container. */
+export function wrapPngInIcoBlob(pngBytes: Uint8Array, width: number, height: number): Blob {
+  const headerSize = 6 + 16;
+  const buffer = new ArrayBuffer(headerSize + pngBytes.byteLength);
+  const view = new DataView(buffer);
+
+  // ICONDIR (6 bytes)
+  view.setUint16(0, 0, true); // reserved
+  view.setUint16(2, 1, true); // type 1 = ICO
+  view.setUint16(4, 1, true); // 1 image
+
+  // ICONDIRENTRY (16 bytes)
+  view.setUint8(6, width >= 256 ? 0 : width);
+  view.setUint8(7, height >= 256 ? 0 : height);
+  view.setUint8(8, 0); // palette color count
+  view.setUint8(9, 0); // reserved
+  view.setUint16(10, 1, true); // color planes
+  view.setUint16(12, 32, true); // bits per pixel
+  view.setUint32(14, pngBytes.byteLength, true);
+  view.setUint32(18, headerSize, true);
+
+  new Uint8Array(buffer, headerSize).set(pngBytes);
+  return new Blob([buffer], { type: 'image/x-icon' });
+}
+
+async function encodeImageDataToAvifBlob(imageData: ImageData, qualityPercent: number): Promise<Blob> {
+  try {
+    const { encode } = await import('@jsquash/avif');
+    const avifBuffer = await encode(imageData, {
+      quality: clamp(Math.round(qualityPercent), MIN_QUALITY, MAX_QUALITY),
+    });
+    return new Blob([avifBuffer], { type: 'image/avif' });
+  } catch (err) {
+    throw new ImageProcessingError(
+      err instanceof Error && err.message
+        ? `AVIF encoding failed: ${err.message}`
+        : 'AVIF encoding failed in this browser.',
+    );
+  }
+}
+
+async function canvasToBlob(
+  canvas: AnyCanvas,
+  mime: string,
+  quality?: number,
+): Promise<Blob | null> {
+  if ('convertToBlob' in canvas && typeof canvas.convertToBlob === 'function') {
+    return canvas.convertToBlob(quality !== undefined ? { type: mime, quality } : { type: mime });
+  }
+  const htmlCanvas = canvas as HTMLCanvasElement;
+  return new Promise<Blob | null>((resolve) =>
+    quality !== undefined ? htmlCanvas.toBlob(resolve, mime, quality) : htmlCanvas.toBlob(resolve, mime),
+  );
+}
+
+async function encodeSurfaceToFormat(
+  surface: CanvasSurface,
+  width: number,
+  height: number,
+  settings: EncodeSettings,
+): Promise<Blob | null> {
+  const { format } = settings;
+  const meta = FORMAT_META[format];
+  const quality = clamp(settings.quality, MIN_QUALITY, MAX_QUALITY) / 100;
+
+  if (format === 'webp' || format === 'jpeg' || format === 'png') {
+    const blob = await canvasToBlob(surface.canvas, meta.mime, meta.lossy ? quality : undefined);
+    if (blob && blob.type !== meta.mime) {
+      if (format === 'webp') {
+        throw new ImageProcessingError('This browser cannot encode WebP. Please use a recent Chrome, Edge or Firefox.');
+      }
+      throw new ImageProcessingError(`This browser cannot encode ${meta.label}.`);
+    }
+    return blob;
+  }
+
+  if (format === 'bmp') {
+    const imageData = surface.ctx.getImageData(0, 0, width, height);
+    return encodeRgbaToBmpBlob(imageData);
+  }
+
+  if (format === 'ico') {
+    const pngBlob = await canvasToBlob(surface.canvas, 'image/png');
+    if (!pngBlob || pngBlob.size === 0) return null;
+    const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+    return wrapPngInIcoBlob(pngBytes, width, height);
+  }
+
+  if (format === 'avif') {
+    const imageData = surface.ctx.getImageData(0, 0, width, height);
+    return encodeImageDataToAvifBlob(imageData, settings.quality);
+  }
+
+  return null;
+}
+
 async function encodeWithOffscreenCanvas(
   source: CanvasImageSource,
   originalWidth: number,
   originalHeight: number,
   targetWidth: number,
   targetHeight: number,
-  quality: number,
+  settings: EncodeSettings,
 ): Promise<Blob | null> {
   const target = createOffscreenSurface(targetWidth, targetHeight);
   if (!target) return null;
@@ -319,7 +653,7 @@ async function encodeWithOffscreenCanvas(
   }
 
   try {
-    renderWithStepDown(
+    renderToSurface(
       source,
       originalWidth,
       originalHeight,
@@ -327,8 +661,9 @@ async function encodeWithOffscreenCanvas(
       targetHeight,
       target.ctx,
       createOffscreenSurface,
+      settings,
     );
-    return await canvas.convertToBlob({ type: 'image/webp', quality });
+    return await encodeSurfaceToFormat(target, targetWidth, targetHeight, settings);
   } finally {
     // Release the backing store eagerly instead of waiting for GC.
     releaseCanvas(canvas);
@@ -341,7 +676,7 @@ async function encodeWithHtmlCanvas(
   originalHeight: number,
   targetWidth: number,
   targetHeight: number,
-  quality: number,
+  settings: EncodeSettings,
 ): Promise<Blob | null> {
   const target = createHtmlSurface(targetWidth, targetHeight);
   if (!target) {
@@ -350,7 +685,7 @@ async function encodeWithHtmlCanvas(
   const canvas = target.canvas as HTMLCanvasElement;
 
   try {
-    renderWithStepDown(
+    renderToSurface(
       source,
       originalWidth,
       originalHeight,
@@ -358,8 +693,9 @@ async function encodeWithHtmlCanvas(
       targetHeight,
       target.ctx,
       createHtmlSurface,
+      settings,
     );
-    return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/webp', quality));
+    return await encodeSurfaceToFormat(target, targetWidth, targetHeight, settings);
   } finally {
     releaseCanvas(canvas);
   }
@@ -374,13 +710,11 @@ export interface ResizeOutput {
 }
 
 /**
- * Decodes `file`, resizes it according to `settings` (`%` scale or `PX` max-width) with
- * high-quality smoothing (using multi-step halving when scaling below 50%) and encodes it
- * to WebP at `settings.quality`.
+ * Decodes `file`, resizes it according to `settings` (preserving original dimensions in
+ * `convert` tab, or `%` / `PX` in `resize` tab, using multi-step halving when scaling
+ * below 50%) and encodes it to the selected `settings.format`.
  */
-export async function resizeImageToWebP(file: Blob, settings: EncodeSettings): Promise<ResizeOutput> {
-  const quality = clamp(settings.quality, MIN_QUALITY, MAX_QUALITY) / 100;
-
+export async function processImage(file: Blob, settings: EncodeSettings): Promise<ResizeOutput> {
   const decoded = await decodeImage(file);
   try {
     const { width, height } = resolveTargetDimensions(decoded.width, decoded.height, settings);
@@ -393,20 +727,17 @@ export async function resizeImageToWebP(file: Blob, settings: EncodeSettings): P
 
     let blob: Blob | null = null;
     try {
-      blob = await encodeWithOffscreenCanvas(decoded.source, decoded.width, decoded.height, width, height, quality);
-    } catch {
+      blob = await encodeWithOffscreenCanvas(decoded.source, decoded.width, decoded.height, width, height, settings);
+    } catch (err) {
+      if (err instanceof ImageProcessingError) throw err;
       blob = null; // fall back to the DOM canvas below
     }
     if (!blob) {
-      blob = await encodeWithHtmlCanvas(decoded.source, decoded.width, decoded.height, width, height, quality);
+      blob = await encodeWithHtmlCanvas(decoded.source, decoded.width, decoded.height, width, height, settings);
     }
 
     if (!blob || blob.size === 0) {
       throw new ImageProcessingError('Encoding failed — the browser returned an empty image.');
-    }
-    if (blob.type !== 'image/webp') {
-      // e.g. browsers without a WebP encoder silently fall back to PNG.
-      throw new ImageProcessingError('This browser cannot encode WebP. Please use a recent Chrome, Edge or Firefox.');
     }
 
     return { blob, width, height, originalWidth: decoded.width, originalHeight: decoded.height };
@@ -414,6 +745,9 @@ export async function resizeImageToWebP(file: Blob, settings: EncodeSettings): P
     decoded.release();
   }
 }
+
+/** Backwards-compatible alias for `processImage`. */
+export const resizeImageToWebP = processImage;
 
 /* -------------------------------------------------------------------------- */
 /*                              Formatting helpers                            */
@@ -440,12 +774,20 @@ export function formatPercentChange(change: number): string {
   return change > 0 ? `+${change}%` : `${change}%`;
 }
 
-/** "hero-banner.png" → "hero-banner.webp" | "hero-banner-50pct.webp" | "hero-banner-1200px.webp". */
-export function buildOutputName(originalName: string, scaleOrSuffix: number | string, appendSuffix: boolean): string {
+/** "hero-banner.png" → "hero-banner.jpg" | "hero-banner-50pct.webp" | "hero-banner-1200px.avif". */
+export function buildOutputName(
+  originalName: string,
+  format: OutputFormat,
+  scaleOrSuffix?: number | string | null,
+  appendSuffix = false,
+): string {
   const base = originalName.replace(/\.[^./\\]+$/, '').trim() || 'image';
-  if (!appendSuffix) return `${base}.webp`;
+  const ext = FORMAT_META[format].extension;
+  if (!appendSuffix || scaleOrSuffix === undefined || scaleOrSuffix === null || scaleOrSuffix === '') {
+    return `${base}.${ext}`;
+  }
   const suffix = typeof scaleOrSuffix === 'number' ? `${scaleOrSuffix}pct` : scaleOrSuffix;
-  return `${base}-${suffix}.webp`;
+  return `${base}-${suffix}.${ext}`;
 }
 
 /** Returns `name` or a "-1", "-2", … variant that is not yet in `used` (case-insensitive). */
@@ -541,10 +883,17 @@ export function downloadBlob(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
-/** Bundles files into a ZIP. WebP is already compressed, so entries are stored without deflate. */
+/** Bundles files into a ZIP. Uncompressed BMPs use DEFLATE; compressed formats use STORE. */
 export async function createZipBlob(entries: ReadonlyArray<{ name: string; blob: Blob }>): Promise<Blob> {
   const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
-  for (const { name, blob } of entries) zip.file(name, blob, { binary: true });
-  return zip.generateAsync({ type: 'blob', compression: 'STORE', mimeType: 'application/zip' });
+  for (const { name, blob } of entries) {
+    const isBmp = /\.bmp$/i.test(name) || blob.type === 'image/bmp';
+    zip.file(name, blob, {
+      binary: true,
+      compression: isBmp ? 'DEFLATE' : 'STORE',
+      ...(isBmp ? { compressionOptions: { level: 6 } } : {}),
+    });
+  }
+  return zip.generateAsync({ type: 'blob', mimeType: 'application/zip' });
 }

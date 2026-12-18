@@ -3,6 +3,7 @@ import { AlertTriangle, ImageIcon, Moon, RefreshCw, Sun, X } from 'lucide-react'
 import type { EncodeSettings, ProcessSettings, QueueItem } from './types/image';
 import {
   DEFAULT_CONCURRENCY,
+  FORMAT_META,
   buildOutputName,
   createConcurrencyLimiter,
   createZipBlob,
@@ -13,7 +14,7 @@ import {
   getErrorMessage,
   isSupportedImage,
   percentChange,
-  resizeImageToWebP,
+  processImage,
   timestampForFilename,
   uniqueFileName,
   yieldToMain,
@@ -24,10 +25,14 @@ import { PreviewModal } from './components/PreviewModal';
 import { QueueRow } from './components/QueueRow';
 
 const DEFAULT_SETTINGS: ProcessSettings = {
+  tab: 'resize',
+  format: 'webp',
   mode: 'percent',
   scale: 50,
   maxWidth: 1200,
   quality: 80,
+  matteColor: '#ffffff',
+  icoSize: 'auto',
   appendSuffix: false,
 };
 
@@ -39,19 +44,44 @@ const createId = () => `${Date.now().toString(36)}-${(idCounter++).toString(36)}
 const MIME_EXTENSION_MAP: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
+  'image/pjpeg': 'jfif',
   'image/webp': 'webp',
   'image/avif': 'avif',
   'image/gif': 'gif',
+  'image/bmp': 'bmp',
+  'image/x-icon': 'ico',
+  'image/vnd.microsoft.icon': 'ico',
+  'image/svg+xml': 'svg',
 };
 
-const GENERIC_CLIPBOARD_NAMES = new Set(['image.png', 'image.jpg', 'image.jpeg', 'image.webp', 'image.avif', 'blob']);
+const GENERIC_CLIPBOARD_NAMES = new Set([
+  'image.png',
+  'image.jpg',
+  'image.jpeg',
+  'image.jfif',
+  'image.webp',
+  'image.avif',
+  'image.bmp',
+  'image.ico',
+  'image.svg',
+  'blob',
+]);
 
 function isOutdated(item: QueueItem, settings: EncodeSettings): boolean {
   if (item.status !== 'done' || !item.result) return false;
-  if (item.result.mode !== settings.mode || item.result.quality !== settings.quality) return true;
-  return settings.mode === 'px'
-    ? item.result.maxWidth !== settings.maxWidth
-    : item.result.scale !== settings.scale;
+  const r = item.result;
+  if (r.tab !== settings.tab || r.format !== settings.format) return true;
+  if (settings.tab === 'resize') {
+    if (r.mode !== settings.mode) return true;
+    if (settings.mode === 'px' ? r.maxWidth !== settings.maxWidth : r.scale !== settings.scale) {
+      return true;
+    }
+  }
+  const meta = FORMAT_META[settings.format];
+  if (meta.lossy && r.quality !== settings.quality) return true;
+  if (!meta.supportsAlpha && r.matteColor !== settings.matteColor) return true;
+  if (settings.format === 'ico' && r.icoSize !== settings.icoSize) return true;
+  return false;
 }
 
 function revokeItemUrls(item: QueueItem) {
@@ -59,7 +89,8 @@ function revokeItemUrls(item: QueueItem) {
   if (item.result) URL.revokeObjectURL(item.result.url);
 }
 
-function getResultSuffix(result: NonNullable<QueueItem['result']>): number | string {
+function getResultSuffix(result: NonNullable<QueueItem['result']>): number | string | null {
+  if (result.tab !== 'resize') return null;
   return result.mode === 'px' ? `${result.maxWidth}px` : result.scale;
 }
 
@@ -127,7 +158,9 @@ export default function App() {
           originalSize: file.size,
           previewUrl: supported ? URL.createObjectURL(file) : null,
           status: supported ? 'pending' : 'error',
-          error: supported ? undefined : 'Unsupported format — use PNG, JPEG, WebP or AVIF.',
+          error: supported
+            ? undefined
+            : 'Unsupported format — use PNG, JPG/JFIF, WebP, AVIF, GIF, BMP, ICO or SVG.',
         };
       });
       commitItems((prev) => [...prev, ...newItems]);
@@ -221,7 +254,7 @@ export default function App() {
       await yieldToMain();
 
       try {
-        const output = await resizeImageToWebP(item.file, snapshot);
+        const output = await processImage(item.file, snapshot);
         const current = findItem(id);
         if (!current) return; // removed mid-flight — no URL was created, nothing to revoke
 
@@ -237,10 +270,14 @@ export default function App() {
             width: output.width,
             height: output.height,
             size: output.blob.size,
+            tab: snapshot.tab,
+            format: snapshot.format,
             mode: snapshot.mode,
             scale: snapshot.scale,
             maxWidth: snapshot.maxWidth,
             quality: snapshot.quality,
+            matteColor: snapshot.matteColor,
+            icoSize: snapshot.icoSize,
           },
         });
       } catch (err) {
@@ -282,12 +319,25 @@ export default function App() {
 
   const encodeSnapshot: EncodeSettings = useMemo(
     () => ({
+      tab: settings.tab,
+      format: settings.format,
       mode: settings.mode,
       scale: settings.scale,
       maxWidth: settings.maxWidth,
       quality: settings.quality,
+      matteColor: settings.matteColor,
+      icoSize: settings.icoSize,
     }),
-    [settings.mode, settings.scale, settings.maxWidth, settings.quality],
+    [
+      settings.tab,
+      settings.format,
+      settings.mode,
+      settings.scale,
+      settings.maxWidth,
+      settings.quality,
+      settings.matteColor,
+      settings.icoSize,
+    ],
   );
 
   const handleConvertAll = () => {
@@ -328,9 +378,10 @@ export default function App() {
     (id: string) => {
       const item = findItem(id);
       if (!item?.result) return;
+      const shouldSuffix = item.result.tab === 'resize' && settings.appendSuffix;
       downloadFromUrl(
         item.result.url,
-        buildOutputName(item.name, getResultSuffix(item.result), settings.appendSuffix),
+        buildOutputName(item.name, item.result.format, getResultSuffix(item.result), shouldSuffix),
       );
     },
     [findItem, settings.appendSuffix],
@@ -351,13 +402,19 @@ export default function App() {
       const used = new Set<string>();
       const entries = done.map((it) => ({
         name: uniqueFileName(
-          buildOutputName(it.name, getResultSuffix(it.result!), settings.appendSuffix),
+          buildOutputName(
+            it.name,
+            it.result!.format,
+            getResultSuffix(it.result!),
+            it.result!.tab === 'resize' && settings.appendSuffix,
+          ),
           used,
         ),
         blob: it.result!.blob,
       }));
       const zip = await createZipBlob(entries);
-      downloadBlob(zip, `resized-images-${timestampForFilename()}.zip`);
+      const prefix = settings.tab === 'convert' ? 'converted-images' : 'resized-images';
+      downloadBlob(zip, `${prefix}-${timestampForFilename()}.zip`);
     } catch (err) {
       setNotice(`Could not create ZIP archive: ${getErrorMessage(err)}`);
     } finally {
@@ -409,7 +466,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="flex items-center gap-2 text-lg font-semibold tracking-[0.08em] text-[var(--text-primary)] uppercase sm:gap-2.5 sm:text-xl">
               <ImageIcon className="size-5 shrink-0 text-[var(--accent-text)]" aria-hidden />
-              <span>Image Resizer</span>
+              <span>Image Resizer &amp; Converter</span>
             </h1>
             {hasItems && (
               <span
@@ -421,7 +478,7 @@ export default function App() {
             )}
           </div>
           <p className="mt-1 text-xs leading-relaxed tracking-[0.03em] text-[var(--text-secondary)]">
-            Batch resize &amp; convert to WebP — runs entirely in your browser.
+            Batch resize &amp; convert between WebP, JPG, PNG, AVIF, BMP &amp; ICO — runs entirely in your browser.
           </p>
         </div>
 
@@ -553,6 +610,7 @@ export default function App() {
       {previewItem && (
         <PreviewModal
           item={previewItem}
+          targetFormat={settings.format}
           onClose={() => setPreviewId(null)}
           onDownload={handleDownload}
           onConvert={handleRetry}

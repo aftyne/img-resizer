@@ -13,7 +13,14 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import type { EncodeSettings, ItemStatus, QueueItem } from '../types/image';
-import { formatBytes, formatPercentChange, percentChange, resolveTargetDimensions } from '../utils/imageProcessor';
+import {
+  FORMAT_META,
+  detectSourceFormatLabel,
+  formatBytes,
+  formatPercentChange,
+  percentChange,
+  resolveTargetDimensions,
+} from '../utils/imageProcessor';
 
 interface QueueRowProps {
   item: QueueItem;
@@ -97,14 +104,35 @@ function QueueRowImpl({
   const canRetry = status === 'error' && item.previewUrl !== null;
   const canPreview = item.previewUrl !== null && !thumbFailed;
 
-  const convertedSettingDesc = result
-    ? result.mode === 'px'
-      ? `Max ${result.maxWidth}px · Q${result.quality}`
-      : `${result.scale}% · Q${result.quality}`
-    : '';
+  const sourceFormatLabel = detectSourceFormatLabel(item.file);
+  const displayFormat = result && !outdated ? result.format : settings.format;
+  const displayFormatMeta = FORMAT_META[displayFormat];
+
+  const convertedSettingDesc = (() => {
+    if (!result) return '';
+    const meta = FORMAT_META[result.format];
+    const parts: string[] = [meta.shortLabel];
+    if (result.tab === 'resize') {
+      parts.push(result.mode === 'px' ? `Max ${result.maxWidth}px` : `${result.scale}%`);
+    } else {
+      parts.push('100%');
+    }
+    if (meta.lossy) parts.push(`Q${result.quality}`);
+    if (!meta.supportsAlpha) parts.push(`Matte ${result.matteColor}`);
+    if (result.format === 'ico') parts.push(result.icoSize === 'auto' ? 'ICO Auto' : `ICO ${result.icoSize}px`);
+    return parts.join(' · ');
+  })();
 
   const renderBadges = () => (
     <>
+      <span className={`${badge} ${TINT.neutral} font-mono`}>
+        <span>{sourceFormatLabel}</span>
+        <ArrowRight className="size-3 text-[var(--text-muted)]" aria-label="to" />
+        <span className={result && !outdated ? 'font-semibold text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'}>
+          {displayFormatMeta.shortLabel}
+        </span>
+      </span>
+
       {hasOriginalDims && (
         <span className={`${badge} ${TINT.neutral} font-mono`}>
           {item.originalWidth}×{item.originalHeight}
@@ -165,8 +193,10 @@ function QueueRowImpl({
           className={iconBtn}
           onClick={() => onDownload(item.id)}
           disabled={!result}
-          title={result ? 'Download WebP' : 'Not converted yet'}
-          aria-label={`Download ${item.name} as WebP`}
+          title={result ? `Download ${FORMAT_META[result.format].label}` : 'Not converted yet'}
+          aria-label={
+            result ? `Download ${item.name} as ${FORMAT_META[result.format].label}` : `Download ${item.name}`
+          }
         >
           <Download className="size-4" aria-hidden />
         </button>

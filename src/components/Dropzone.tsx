@@ -121,7 +121,7 @@ export function Dropzone({ compact, onFiles }: DropzoneProps) {
               {isDragging ? 'Drop images to add them' : 'Drop images here, click to browse, or press Ctrl+V'}
             </p>
             <p className="mt-1.5 text-xs leading-relaxed tracking-[0.03em] text-[var(--text-muted)]">
-              PNG, JPEG, WebP or AVIF · single, bulk or clipboard paste · processed locally, nothing is uploaded
+              PNG, JPG/JFIF, WebP, AVIF, GIF, BMP, ICO or SVG · single, bulk or clipboard paste · processed locally
             </p>
           </div>
         </div>

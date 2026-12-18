@@ -1,18 +1,19 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, Columns2, Download, Eye, Maximize2, Minimize2, Sparkles, X, Zap } from 'lucide-react';
-import type { QueueItem } from '../types/image';
-import { formatBytes, formatPercentChange, percentChange } from '../utils/imageProcessor';
+import type { OutputFormat, QueueItem } from '../types/image';
+import { FORMAT_META, formatBytes, formatPercentChange, percentChange } from '../utils/imageProcessor';
 
 type CompareMode = 'processed' | 'original' | 'side-by-side';
 
 interface PreviewModalProps {
   item: QueueItem;
+  targetFormat: OutputFormat;
   onClose: () => void;
   onDownload: (id: string) => void;
   onConvert: (id: string) => void;
 }
 
-export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewModalProps) {
+export function PreviewModal({ item, targetFormat, onClose, onDownload, onConvert }: PreviewModalProps) {
   const hasResult = Boolean(item.result);
   const [compareMode, setCompareMode] = useState<CompareMode>(hasResult ? 'processed' : 'original');
   const [nativeScale, setNativeScale] = useState<boolean>(true);
@@ -42,6 +43,7 @@ export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewMo
   }, [onClose]);
 
   const { result } = item;
+  const outputLabel = FORMAT_META[result ? result.format : targetFormat].label;
   const change = result ? percentChange(item.originalSize, result.size) : 0;
   const isProcessing = item.status === 'processing' || item.status === 'queued';
 
@@ -77,7 +79,7 @@ export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewMo
                   <>
                     <ArrowRight className="size-3 shrink-0 text-[var(--text-muted)]" aria-hidden />
                     <span className="font-semibold text-[var(--text-primary)]">
-                      WebP: {result.width}×{result.height} ({formatBytes(result.size)})
+                      {outputLabel}: {result.width}×{result.height} ({formatBytes(result.size)})
                     </span>
                     <span
                       className={`rounded-[2px] px-1.5 py-0.5 text-[11px] font-semibold ${
@@ -220,7 +222,7 @@ export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewMo
             <div className="flex min-h-[220px] flex-1 flex-col md:min-h-0">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs">
                 <span className="font-semibold tracking-[0.06em] text-[var(--accent-text)] uppercase">
-                  After · Processed WebP
+                  After · Processed {outputLabel}
                 </span>
                 {result ? (
                   <span className="font-mono text-[var(--text-primary)] tabular-nums">
@@ -243,7 +245,7 @@ export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewMo
                 ) : (
                   <div className="flex flex-col items-center gap-3 rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-4 py-4 text-center backdrop-blur-xs sm:px-5">
                     <p className="text-xs text-[var(--text-secondary)]">
-                      Convert this image to inspect the WebP output side-by-side.
+                      Convert this image to inspect the {outputLabel} output side-by-side.
                     </p>
                     <button
                       type="button"
@@ -273,7 +275,7 @@ export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewMo
             ) : (
               <div className="flex flex-col items-center gap-3 rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-4 py-5 text-center backdrop-blur-xs sm:px-6">
                 <p className="text-xs text-[var(--text-secondary)]">
-                  This image has not been converted to WebP yet.
+                  This image has not been converted to {outputLabel} yet.
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <button
@@ -319,7 +321,7 @@ export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewMo
             {compareMode === 'processed' && result ? (
               <>
                 <span className="font-semibold tracking-[0.05em] text-[var(--accent-text)] uppercase">
-                  Showing: Processed WebP ({nativeScale ? '1:1 Native' : 'Fit'})
+                  Showing: Processed {outputLabel} ({nativeScale ? '1:1 Native' : 'Fit'})
                 </span>
                 <span>·</span>
                 <span>
@@ -359,7 +361,7 @@ export function PreviewModal({ item, onClose, onDownload, onConvert }: PreviewMo
                 className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-[2px] bg-[var(--accent)] px-3.5 text-xs font-medium tracking-[0.06em] text-[var(--accent-fg)] uppercase transition-colors outline-none hover:bg-[var(--accent-hover)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] sm:h-8 sm:min-h-0 sm:flex-initial"
               >
                 <Download className="size-3.5 shrink-0" aria-hidden />
-                Download WebP
+                Download {outputLabel}
               </button>
             )}
             <button
